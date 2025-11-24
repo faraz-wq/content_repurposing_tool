@@ -1,0 +1,89 @@
+"""
+Content Generation Agent
+
+This agent is responsible for:
+- Retrieving relevant context from ChromaDB
+- Formatting prompts with the selected template
+- Generating final content using LLM
+- Tracking source documents
+"""
+
+from langchain_chroma import Chroma
+from langchain_openai import ChatOpenAI
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_core.messages import HumanMessage
+
+from ..models import WorkflowState
+from ..config import (
+    MODEL_NAME,
+    OPENROUTER_API_KEY,
+    OPENROUTER_BASE_URL,
+    EMBEDDING_MODEL_NAME,
+    DB_PATH,
+    RETRIEVAL_K,
+    CONTENT_GENERATION_TEMPERATURE,
+    PROMPT_TEMPLATES,
+)
+
+
+def content_generation_agent(state: WorkflowState) -> WorkflowState:
+    """
+    Agent responsible for retrieving relevant context and generating content
+    based on the selected template.
+    
+    Args:
+        state: Current workflow state
+        
+    Returns:
+        Updated workflow state with generated_content and source_documents
+    """
+    print(f"✍️  [Content Generation Agent] Generating {state['content_type']}...")
+    
+    try:
+        # Initialize embeddings
+        embedding_model = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL_NAME)
+        
+        # Load vector database
+        vector_db = Chroma(
+            persist_directory=DB_PATH, 
+            embedding_function=embedding_model
+        )
+        
+        # Retrieve relevant documents
+        retriever = vector_db.as_retriever(search_kwargs={"k": RETRIEVAL_K})
+        docs = retriever.invoke(state["query"])
+        
+        # Combine context from retrieved documents
+        context = "\n\n".join([doc.page_content for doc in docs])
+        state["retrieved_context"] = context
+        state["source_documents"] = docs
+        
+        print(f"📚 Retrieved {len(docs)} relevant document chunks")
+        
+        # Initialize LLM for content generation
+        llm = ChatOpenAI(
+            model=MODEL_NAME,
+            temperature=CONTENT_GENERATION_TEMPERATURE,
+            openai_api_key=OPENROUTER_API_KEY,
+            openai_api_base=OPENROUTER_BASE_URL
+        )
+        
+        # Get the appropriate template
+        template = PROMPT_TEMPLATES[state["content_type"]]
+        
+        # Format prompt with context and query
+        formatted_prompt = template.format(
+            context=context,
+            question=state["query"]
+        )
+        
+        # Generate content
+        response = llm.invoke([HumanMessage(content=formatted_prompt)])
+        state["generated_content"] = response.content
+        
+        print("✅ Content generated successfully!")
+        
+    except Exception as e:
+        state["error"] = f"Content generation error: {str(e)}"
+    
+    return state
