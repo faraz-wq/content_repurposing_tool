@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Content Repurposing Engine</title>
+    <meta name="description" content="AI-powered content repurposing for multiple formats">
+    <link rel="stylesheet" href="/static/css/styles.css">
+</head>
+
+<body>
+    <div class="container">
+        <!-- Header -->
+        <header class="header">
+            <div class="header-content">
+                <h1 class="logo">
+                    <span class="logo-icon">✨</span>
+                    Content Repurposing Engine
+                </h1>
+                <p class="tagline">Transform your ideas into engaging content across multiple formats</p>
+            </div>
+            <div class="status-indicator" id="statusIndicator">
+                <span class="status-dot"></span>
+                <span class="status-text">Checking status...</span>
+            </div>
+        </header>
+
+        <!-- Main Content -->
+        <main class="main-content">
+            <!-- Input Section -->
+            <section class="input-section">
+                <div class="card">
+                    <h2 class="section-title">What would you like to create?</h2>
+
+                    <div class="form-group">
+                        <label for="queryInput" class="form-label">
+                            Your Topic or Query
+                            <span class="required">*</span>
+                        </label>
+                        <textarea id="queryInput" class="form-input"
+                            placeholder="e.g., Benefits of renewable energy, Tips for sustainable living..." rows="4"
+                            maxlength="1000"></textarea>
+                        <div class="char-counter">
+                            <span id="charCount">0</span> / 1000
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label class="form-label">
+                            Source Content
+                            <span class="required">*</span>
+                        </label>
+
+                        <div class="source-tabs">
+                            <button class="tab-btn active" data-tab="text">
+                                📝 Text Input
+                            </button>
+                            <button class="tab-btn" data-tab="file">
+                                📎 Upload File
+                            </button>
+                        </div>
+
+                        <div class="tab-content active" id="textTab">
+                            <textarea id="sourceContentInput" class="form-input"
+                                placeholder="Paste your source content here (article, blog post, research, etc.)..."
+                                rows="8"></textarea>
+                            <div class="input-hint">
+                                💡 Provide the source material you want to repurpose
+                            </div>
+                        </div>
+
+                        <div class="tab-content" id="fileTab" style="display: none;">
+                            <div class="file-upload-area" id="fileUploadArea">
+                                <input type="file" id="fileInput" accept=".pdf,.docx,.txt" hidden>
+                                <div class="upload-placeholder">
+                                    <span class="upload-icon">📁</span>
+                                    <p class="upload-text">Click to upload or drag and drop</p>
+                                    <p class="upload-hint">PDF, DOCX, or TXT (Max 10MB)</p>
+                                </div>
+                                <div class="file-info" id="fileInfo" style="display: none;">
+                                    <span class="file-icon">📄</span>
+                                    <span class="file-name" id="fileName"></span>
+                                    <button class="remove-file-btn" id="removeFileBtn">✕</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="contentType" class="form-label">
+                            Content Format
+                        </label>
+                        <div class="content-type-grid" id="contentTypeGrid">
+                            <button class="content-type-btn active" data-type="auto">
+                                <span class="btn-icon">🤖</span>
+                                <span class="btn-label">Auto-Select</span>
+                                <span class="btn-desc">AI chooses best format</span>
+                            </button>
+                            <button class="content-type-btn" data-type="linkedin_post">
+                                <span class="btn-icon">💼</span>
+                                <span class="btn-label">LinkedIn Post</span>
+                                <span class="btn-desc">150 words, engaging</span>
+                            </button>
+                            <button class="content-type-btn" data-type="linkedin_article">
+                                <span class="btn-icon">📄</span>
+                                <span class="btn-label">LinkedIn Article</span>
+                                <span class="btn-desc">800-1000 words</span>
+                            </button>
+                            <button class="content-type-btn" data-type="twitter_thread">
+                                <span class="btn-icon">🐦</span>
+                                <span class="btn-label">Twitter Thread</span>
+                                <span class="btn-desc">10 tweets max</span>
+                            </button>
+                            <button class="content-type-btn" data-type="email_chain">
+                                <span class="btn-icon">📧</span>
+                                <span class="btn-label">Email Chain</span>
+                                <span class="btn-desc">3-part sequence</span>
+                            </button>
+                        </div>
+                    </div>
+
+                    <button id="generateBtn" class="generate-btn" disabled>
+                        <span class="btn-text">Generate Content</span>
+                        <span class="btn-icon-arrow">→</span>
+                    </button>
+                </div>
+            </section>
+
+            <!-- Output Section -->
+            <section class="output-section" id="outputSection" style="display: none;">
+                <div class="card">
+                    <div class="output-header">
+                        <h2 class="section-title">Generated Content</h2>
+                        <div class="output-meta">
+                            <span class="meta-badge" id="contentTypeBadge"></span>
+                            <button class="copy-btn" id="copyBtn">
+                                <span class="copy-icon">📋</span>
+                                Copy
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="output-content" id="outputContent"></div>
+
+                    <div class="sources-section" id="sourcesSection" style="display: none;">
+                        <h3 class="sources-title">📚 Sources</h3>
+                        <div class="sources-list" id="sourcesList"></div>
+                    </div>
+
+                    <button class="new-generation-btn" id="newGenerationBtn">
+                        Create Another
+                    </button>
+                </div>
+            </section>
+
+            <!-- Loading State -->
+            <section class="loading-section" id="loadingSection" style="display: none;">
+                <div class="card loading-card">
+                    <div class="loading-spinner"></div>
+                    <h3 class="loading-title">Generating your content...</h3>
+                    <p class="loading-text" id="loadingText">Analyzing your query</p>
+                    <div class="loading-steps">
+                        <div class="step" id="step1">
+                            <span class="step-icon">📄</span>
+                            <span class="step-label">Processing documents</span>
+                        </div>
+                        <div class="step" id="step2">
+                            <span class="step-icon">🎯</span>
+                            <span class="step-label">Selecting template</span>
+                        </div>
+                        <div class="step" id="step3">
+                            <span class="step-icon">✨</span>
+                            <span class="step-label">Generating content</span>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Error State -->
+            <section class="error-section" id="errorSection" style="display: none;">
+                <div class="card error-card">
+                    <div class="error-icon">⚠️</div>
+                    <h3 class="error-title">Oops! Something went wrong</h3>
+                    <p class="error-message" id="errorMessage"></p>
+                    <button class="retry-btn" id="retryBtn">Try Again</button>
+                </div>
+            </section>
+        </main>
+
+        <!-- Footer -->
+        <footer class="footer">
+            <p>Powered by LangGraph Multi-Agent Workflow</p>
+        </footer>
+    </div>
+
+    <script src="/static/js/app.js"></script>
+</body>
+
+</html>

@@ -8,18 +8,15 @@ This agent is responsible for:
 - Tracking source documents
 """
 
-from langchain_chroma import Chroma
 from langchain_openai import ChatOpenAI
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_core.messages import HumanMessage
 
 from ..models import WorkflowState
+from ..agents.document_processor import get_vector_db
 from ..config import (
     MODEL_NAME,
     OPENROUTER_API_KEY,
     OPENROUTER_BASE_URL,
-    EMBEDDING_MODEL_NAME,
-    DB_PATH,
     RETRIEVAL_K,
     CONTENT_GENERATION_TEMPERATURE,
     PROMPT_TEMPLATES,
@@ -40,14 +37,18 @@ def content_generation_agent(state: WorkflowState) -> WorkflowState:
     print(f"✍️  [Content Generation Agent] Generating {state['content_type']}...")
     
     try:
-        # Initialize embeddings
-        embedding_model = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL_NAME)
+        # Get the vector database from global storage using collection_id
+        collection_id = state.get("_db_collection_id")
         
-        # Load vector database
-        vector_db = Chroma(
-            persist_directory=DB_PATH, 
-            embedding_function=embedding_model
-        )
+        if not collection_id:
+            state["error"] = "Vector database collection ID not found"
+            return state
+        
+        vector_db = get_vector_db(collection_id)
+        
+        if not vector_db:
+            state["error"] = "Vector database not available"
+            return state
         
         # Retrieve relevant documents
         retriever = vector_db.as_retriever(search_kwargs={"k": RETRIEVAL_K})
@@ -85,5 +86,6 @@ def content_generation_agent(state: WorkflowState) -> WorkflowState:
         
     except Exception as e:
         state["error"] = f"Content generation error: {str(e)}"
+        print(f"❌ Error: {e}")
     
     return state
