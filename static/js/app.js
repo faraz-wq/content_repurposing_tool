@@ -9,6 +9,7 @@ let selectedContentType = 'auto'; // Track selected content type
 let generatedContentTypes = new Set(); // Track which content types have been generated
 let messageCount = 0;
 const MAX_MESSAGES = 10; // Limit on chat messages
+let currentSessionId = null; // Track current session ID
 
 // DOM Elements
 const statusIndicator = document.getElementById('statusIndicator');
@@ -35,6 +36,8 @@ const removeFileBtn = document.getElementById('removeFileBtn');
 // Chat section
 const chatSection = document.getElementById('chatSection');
 const sourceBadge = document.getElementById('sourceBadge');
+const sessionBadge = document.getElementById('sessionBadge');
+const sessionIdDisplay = document.getElementById('sessionId');
 const changeSourceBtn = document.getElementById('changeSourceBtn');
 const chatMessages = document.getElementById('chatMessages');
 const chatInput = document.getElementById('chatInput');
@@ -289,6 +292,12 @@ function resetToUpload() {
     chatInput.value = '';
     tokenCount.textContent = '0';
     sendBtn.disabled = true;
+
+    // Clear session ID
+    currentSessionId = null;
+    if (sessionBadge) {
+        sessionBadge.style.display = 'none';
+    }
 }
 
 // Select Content Type
@@ -335,30 +344,20 @@ async function handleSendMessage() {
     // Increment message count
     messageCount++;
 
-    // Show loading
-    showLoadingInChat();
-
     try {
-        // Generate content with selected content type
+        // Generate content with streaming (message will be created and updated inside)
         const result = await generateContent(message, selectedContentType !== 'auto' ? selectedContentType : null);
-
-        // Hide loading
-        hideLoadingInChat();
-
-        // Add AI response
-        addAIMessage(result.content_type, result.generated_content);
 
         // Mark content type as generated
         generatedContentTypes.add(result.content_type);
         updateQuickActionButtons();
 
     } catch (error) {
-        hideLoadingInChat();
         showError(error.message);
     }
 }
 
-// Generate Content
+// Generate Content with Streaming
 async function generateContent(query = null, contentType = null) {
     let response;
 
@@ -373,7 +372,7 @@ async function generateContent(query = null, contentType = null) {
             payload.content_type = contentType;
         }
 
-        response = await fetch(`${API_BASE_URL}/api/v1/generate`, {
+        response = await fetch(`${API_BASE_URL}/api/v1/generate-stream`, {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json'
@@ -390,7 +389,7 @@ async function generateContent(query = null, contentType = null) {
             formData.append('content_type', contentType);
         }
 
-        response = await fetch(`${API_BASE_URL}/api/v1/generate-from-file`, {
+        response = await fetch(`${API_BASE_URL}/api/v1/generate-from-file-stream`, {
             method: 'POST',
             body: formData
         });
@@ -401,16 +400,109 @@ async function generateContent(query = null, contentType = null) {
         throw new Error(errorData.detail || 'Generation failed');
     }
 
-    const data = await response.json();
+    // Handle streaming response
+    return await handleStreamingResponse(response);
+}
 
-    if (!data.success) {
-        throw new Error(data.error || 'Unknown error');
+// Handle Streaming Response (SSE)
+async function handleStreamingResponse(response) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+
+    let fullContent = '';
+    let finalContentType = 'auto';
+    let buffer = '';
+    let pendingUpdates = [];
+    let isUpdating = false;
+
+    // Create AI message container that will be updated
+    const messageDiv = createStreamingAIMessage();
+    const contentElement = messageDiv.querySelector('.generated-content');
+
+    // Dynamic update function using requestAnimationFrame for smooth rendering
+    const updateContent = () => {
+        if (pendingUpdates.length > 0) {
+            // Process chunks dynamically - more chunks when buffer is large
+            const chunkCount = Math.min(pendingUpdates.length, Math.max(1, Math.floor(pendingUpdates.length / 2)));
+            for (let i = 0; i < chunkCount; i++) {
+                fullContent += pendingUpdates.shift();
+            }
+            contentElement.textContent = fullContent;
+            scrollToBottom();
+        }
+
+        if (pendingUpdates.length > 0 || isUpdating) {
+            requestAnimationFrame(updateContent);
+        }
+    };
+
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+
+            // Process complete SSE messages
+            const lines = buffer.split('\n\n');
+            buffer = lines.pop() || ''; // Keep incomplete message in buffer
+
+            for (const line of lines) {
+                if (line.startsWith('data: ')) {
+                    const data = JSON.parse(line.slice(6));
+
+                    if (data.type === 'session') {
+                        // Display session ID
+                        displaySessionId(data.session_id);
+                    } else if (data.type === 'start') {
+                        finalContentType = data.content_type;
+                        updateContentTypeBadge(messageDiv, finalContentType);
+                    } else if (data.type === 'token') {
+                        pendingUpdates.push(data.content);
+
+                        // Start update loop if not already running
+                        if (!isUpdating) {
+                            isUpdating = true;
+                            requestAnimationFrame(updateContent);
+                        }
+                    } else if (data.type === 'error') {
+                        throw new Error(data.error);
+                    } else if (data.type === 'end') {
+                        // Stream complete
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Ensure all pending updates are processed
+        while (pendingUpdates.length > 0) {
+            fullContent += pendingUpdates.shift();
+        }
+        contentElement.textContent = fullContent;
+        isUpdating = false;
+
+    } catch (error) {
+        console.error('Streaming error:', error);
+        isUpdating = false;
+        throw error;
     }
 
     return {
-        content_type: data.content_type,
-        generated_content: data.generated_content
+        content_type: finalContentType,
+        generated_content: fullContent
     };
+}
+
+// Display Session ID
+function displaySessionId(sessionId) {
+    currentSessionId = sessionId;
+    if (sessionIdDisplay && sessionBadge) {
+        const shortId = sessionId.split('-').slice(-1)[0]; // Show last segment
+        sessionIdDisplay.textContent = shortId;
+        sessionBadge.style.display = 'inline';
+        sessionIdDisplay.title = sessionId; // Show full ID on hover
+    }
 }
 
 // Add User Message
@@ -441,6 +533,34 @@ function addAIMessage(contentType, content) {
     `;
     chatMessages.appendChild(messageDiv);
     scrollToBottom();
+}
+
+// Create Streaming AI Message (initially empty, will be filled as tokens arrive)
+function createStreamingAIMessage() {
+    const messageDiv = document.createElement('div');
+    messageDiv.className = 'ai-message';
+    messageDiv.innerHTML = `
+        <div class="ai-message-content">
+            <span class="content-type-badge">Generating...</span>
+            <div class="generated-content"></div>
+            <div class="message-actions">
+                <button class="copy-btn-small" onclick="copyContent(this)">
+                    <span>📋</span> Copy
+                </button>
+            </div>
+        </div>
+    `;
+    chatMessages.appendChild(messageDiv);
+    scrollToBottom();
+    return messageDiv;
+}
+
+// Update Content Type Badge
+function updateContentTypeBadge(messageDiv, contentType) {
+    const badge = messageDiv.querySelector('.content-type-badge');
+    if (badge) {
+        badge.textContent = formatContentType(contentType);
+    }
 }
 
 // Copy Content

@@ -204,6 +204,7 @@ async def generate_content(request: ContentGenerationRequest):
         if cached_result:
             return ContentGenerationResponse(
                 success=True,
+                session_id=session_id,
                 content_type=request.content_type or "auto",
                 generated_content=cached_result["generated_content"],
                 sources=[SourceDocument(**s) for s in cached_result.get("sources", [])],
@@ -231,6 +232,7 @@ async def generate_content(request: ContentGenerationRequest):
         "query": request.query,
         "source_content": request.source_content,
         "content_type": request.content_type,
+        "retrieval_k": request.retrieval_k,  # Optional custom k value
         "vector_db_ready": False,
         "retrieved_context": None,
         "generated_content": None,
@@ -313,6 +315,7 @@ async def generate_content(request: ContentGenerationRequest):
         # Return successful response
         return ContentGenerationResponse(
             success=True,
+            session_id=session_id,
             content_type=final_state["content_type"],
             generated_content=final_state["generated_content"],
             sources=sources,
@@ -373,6 +376,9 @@ async def generate_content_stream(request: ContentGenerationRequest):
         print(f"⚠️  Failed to create session: {e}")
 
     async def event_generator():
+        # Send session ID first
+        yield f"data: {json.dumps({'type': 'session', 'session_id': session_id})}\n\n"
+
         # Check cache first
         try:
             cached_result = await cache_manager.get_cached_content(
@@ -380,7 +386,7 @@ async def generate_content_stream(request: ContentGenerationRequest):
                 request.source_content,
                 request.content_type or "auto"
             )
-            
+
             if cached_result:
                 # Stream cached content
                 yield f"data: {json.dumps({'type': 'start', 'content_type': cached_result.get('content_type', 'auto')})}\n\n"
@@ -420,6 +426,7 @@ async def generate_content_stream(request: ContentGenerationRequest):
             "query": request.query,
             "source_content": request.source_content,
             "content_type": request.content_type,
+            "retrieval_k": request.retrieval_k,  # Optional custom k value
             "vector_db_ready": False,
             "retrieved_context": None,
             "generated_content": None,
@@ -444,7 +451,12 @@ async def generate_content_stream(request: ContentGenerationRequest):
                     content = event["data"]["chunk"].content
                     if content:
                         full_content += content
-                        yield f"data: {json.dumps({'type': 'token', 'content': content})}\n\n"
+                        # Split content into smaller chunks for more granular streaming
+                        chunk_size = max(1, len(content) // 3) if len(content) > 5 else len(content)
+                        for i in range(0, len(content), chunk_size):
+                            mini_chunk = content[i:i+chunk_size]
+                            yield f"data: {json.dumps({'type': 'token', 'content': mini_chunk})}\n\n"
+                            await asyncio.sleep(0.01)  # Small delay for smoother streaming
                 
                 elif kind == "on_chain_end":
                     # Check if this is the end of the main workflow
@@ -513,6 +525,209 @@ async def generate_content_stream(request: ContentGenerationRequest):
 
 
 @app.post(
+    "/api/v1/generate-from-file-stream",
+    status_code=status.HTTP_200_OK,
+    tags=["Content Generation"],
+)
+async def generate_content_from_file_stream(
+    file: UploadFile = File(..., description="Source file (PDF, DOCX, or TXT)"),
+    query: str = Form(..., description="The topic or query to generate content for"),
+    content_type: str = Form(None, description="Type of content to generate (optional)"),
+    retrieval_k: int = Form(None, description="Number of chunks to retrieve (optional, 1-20)"),
+):
+    """
+    Stream content generation from an uploaded file.
+    Returns Server-Sent Events (SSE).
+
+    - **file**: Upload a PDF, DOCX, or TXT file containing source content
+    - **query**: The topic or query to generate content for
+    - **content_type**: Type of content to generate (optional, AI will auto-select if not provided)
+    """
+
+    if not workflow_app:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Workflow not initialized. Please try again later."
+        )
+
+    # Validate content_type if provided
+    if content_type and content_type not in PROMPT_TEMPLATES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid content_type. Must be one of: {list(PROMPT_TEMPLATES.keys())}"
+        )
+
+    # Validate file type
+    allowed_extensions = ['.pdf', '.docx', '.txt']
+    file_ext = os.path.splitext(file.filename)[1].lower()
+
+    if file_ext not in allowed_extensions:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file type: {file_ext}. Allowed types: {', '.join(allowed_extensions)}"
+        )
+
+    try:
+        # Read file content
+        file_content = await file.read()
+
+        # Extract text from file
+        try:
+            source_content = extract_text_from_file(
+                io.BytesIO(file_content),
+                file.filename
+            )
+        except ValueError as e:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(e)
+            )
+
+        if not source_content.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No text content could be extracted from the file"
+            )
+
+        # Create session and thread ID
+        session_id = f"session-{uuid.uuid4()}"
+        thread_id = f"request-{uuid.uuid4()}"
+
+        # Create session in database
+        try:
+            await session_manager.create_session(session_id)
+        except Exception as e:
+            print(f"⚠️  Failed to create session: {e}")
+
+        async def event_generator():
+            # Send session ID first
+            yield f"data: {json.dumps({'type': 'session', 'session_id': session_id})}\n\n"
+
+            # Create query record
+            start_time = time.time()
+            query_id = None
+            try:
+                query_id = await query_manager.create_query(
+                    session_id,
+                    query,
+                    source_content,
+                    content_type
+                )
+            except Exception as e:
+                print(f"⚠️  Failed to create query record: {e}")
+
+            # Initialize fresh state
+            initial_state = {
+                "query": query,
+                "source_content": source_content,
+                "content_type": content_type,
+                "retrieval_k": retrieval_k,  # Optional custom k value
+                "vector_db_ready": False,
+                "retrieved_context": None,
+                "generated_content": None,
+                "source_documents": None,
+                "error": None,
+            }
+
+            config = {"configurable": {"thread_id": thread_id}}
+
+            full_content = ""
+            final_content_type = content_type
+            sources = []
+            error_occurred = None
+
+            try:
+                # Stream events from the workflow
+                async for event in workflow_app.astream_events(initial_state, config, version="v1"):
+                    kind = event["event"]
+
+                    # Handle different event types
+                    if kind == "on_chat_model_stream":
+                        content = event["data"]["chunk"].content
+                        if content:
+                            full_content += content
+                            # Split content into smaller chunks for more granular streaming
+                            chunk_size = max(1, len(content) // 3) if len(content) > 5 else len(content)
+                            for i in range(0, len(content), chunk_size):
+                                mini_chunk = content[i:i+chunk_size]
+                                yield f"data: {json.dumps({'type': 'token', 'content': mini_chunk})}\n\n"
+                                await asyncio.sleep(0.01)  # Small delay for smoother streaming
+
+                    elif kind == "on_chain_end":
+                        # Check if this is the end of the main workflow
+                        if event["name"] == "LangGraph":
+                            output = event["data"].get("output")
+                            if output:
+                                if output.get("content_type"):
+                                    final_content_type = output["content_type"]
+                                    yield f"data: {json.dumps({'type': 'start', 'content_type': final_content_type})}\n\n"
+
+                                if output.get("source_documents"):
+                                    raw_sources = output["source_documents"]
+                                    sources = []
+                                    for doc in raw_sources:
+                                        sources.append({
+                                            "source": file.filename,
+                                            "page": doc.metadata.get("page", 0),
+                                            "content_preview": doc.page_content[:100] + "..." if len(doc.page_content) > 100 else doc.page_content
+                                        })
+                                    yield f"data: {json.dumps({'type': 'sources', 'sources': sources})}\n\n"
+
+                                if output.get("error"):
+                                    error_occurred = output["error"]
+                                    yield f"data: {json.dumps({'type': 'error', 'error': error_occurred})}\n\n"
+
+                # End of stream
+                yield f"data: {json.dumps({'type': 'end', 'cached': False})}\n\n"
+
+                # Post-processing: Update DB and Cache
+                processing_time_ms = int((time.time() - start_time) * 1000)
+
+                if query_id:
+                    status = "failed" if error_occurred else "completed"
+                    try:
+                        await query_manager.update_query_status(
+                            query_id, status, processing_time_ms, error_occurred
+                        )
+                    except Exception as e:
+                        print(f"⚠️  Failed to update query status: {e}")
+
+                if not error_occurred and full_content:
+                    try:
+                        await cache_manager.cache_content(
+                            query,
+                            source_content,
+                            final_content_type,
+                            full_content,
+                            sources
+                        )
+                    except Exception as e:
+                        print(f"⚠️  Failed to cache result: {e}")
+
+            except Exception as e:
+                print(f"❌ Streaming error: {e}")
+                yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
+
+                if query_id:
+                    try:
+                        await query_manager.update_query_status(
+                            query_id, "failed", int((time.time() - start_time) * 1000), str(e)
+                        )
+                    except:
+                        pass
+
+        return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Unexpected error during file processing: {str(e)}"
+        )
+
+
+@app.post(
     "/api/v1/generate-from-file",
     response_model=ContentGenerationResponse,
     status_code=status.HTTP_200_OK,
@@ -526,6 +741,7 @@ async def generate_content_from_file(
     file: UploadFile = File(..., description="Source file (PDF, DOCX, or TXT)"),
     query: str = Form(..., description="The topic or query to generate content for"),
     content_type: str = Form(None, description="Type of content to generate (optional)"),
+    retrieval_k: int = Form(None, description="Number of chunks to retrieve (optional, 1-20)"),
 ):
     """
     Generate content from an uploaded file.
@@ -584,22 +800,30 @@ async def generate_content_from_file(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="No text content could be extracted from the file"
             )
-        
-        # Create a unique thread ID for this request
+
+        # Create session and thread ID
+        session_id = f"session-{uuid.uuid4()}"
         thread_id = f"request-{uuid.uuid4()}"
+
+        # Create session in database
+        try:
+            await session_manager.create_session(session_id)
+        except Exception as e:
+            print(f"⚠️  Failed to create session: {e}")
         
         # Initialize fresh state
         initial_state = {
             "query": query,
             "source_content": source_content,
             "content_type": content_type,
+            "retrieval_k": retrieval_k,  # Optional custom k value
             "vector_db_ready": False,
             "retrieved_context": None,
             "generated_content": None,
             "source_documents": None,
             "error": None,
         }
-        
+
         # Execute workflow
         config = {"configurable": {"thread_id": thread_id}}
         final_state = workflow_app.invoke(initial_state, config)
@@ -633,6 +857,7 @@ async def generate_content_from_file(
         # Return successful response
         return ContentGenerationResponse(
             success=True,
+            session_id=session_id,
             content_type=final_state["content_type"],
             generated_content=final_state["generated_content"],
             sources=sources,

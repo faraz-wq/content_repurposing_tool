@@ -10,6 +10,8 @@ from .settings import (
     CHUNK_SIZE,
     CHUNK_OVERLAP,
     RETRIEVAL_K,
+    RETRIEVAL_K_BY_TYPE,
+    get_retrieval_k,
     TEMPLATE_SELECTION_TEMPERATURE,
     CONTENT_GENERATION_TEMPERATURE,
 )
@@ -25,6 +27,8 @@ __all__ = [
     'CHUNK_SIZE',
     'CHUNK_OVERLAP',
     'RETRIEVAL_K',
+    'RETRIEVAL_K_BY_TYPE',
+    'get_retrieval_k',
     'TEMPLATE_SELECTION_TEMPERATURE',
     'CONTENT_GENERATION_TEMPERATURE',
     'PROMPT_TEMPLATES',

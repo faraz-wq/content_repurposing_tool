@@ -17,7 +17,7 @@ from ..config import (
     MODEL_NAME,
     OPENROUTER_API_KEY,
     OPENROUTER_BASE_URL,
-    RETRIEVAL_K,
+    get_retrieval_k,
     CONTENT_GENERATION_TEMPERATURE,
     PROMPT_TEMPLATES,
 )
@@ -49,17 +49,23 @@ def content_generation_agent(state: WorkflowState) -> WorkflowState:
         if not vector_db:
             state["error"] = "Vector database not available"
             return state
-        
+
+        # Determine dynamic k value based on content type and custom override
+        k = get_retrieval_k(
+            content_type=state.get("content_type"),
+            custom_k=state.get("retrieval_k")  # Allow custom override from request
+        )
+
         # Retrieve relevant documents
-        retriever = vector_db.as_retriever(search_kwargs={"k": RETRIEVAL_K})
+        retriever = vector_db.as_retriever(search_kwargs={"k": k})
         docs = retriever.invoke(state["query"])
-        
+
         # Combine context from retrieved documents
         context = "\n\n".join([doc.page_content for doc in docs])
         state["retrieved_context"] = context
         state["source_documents"] = docs
-        
-        print(f"📚 Retrieved {len(docs)} relevant document chunks")
+
+        print(f"📚 Retrieved {len(docs)} relevant document chunks (k={k} for {state['content_type']})")
         
         # Initialize LLM for content generation
         llm = ChatOpenAI(

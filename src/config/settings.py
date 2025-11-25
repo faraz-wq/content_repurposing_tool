@@ -32,8 +32,35 @@ CHUNK_SIZE = 800
 CHUNK_OVERLAP = 100
 
 # --- RETRIEVAL CONFIGURATION ---
-RETRIEVAL_K = 5  # Number of chunks to retrieve
+RETRIEVAL_K = 10  # Default number of chunks to retrieve
+
+# Dynamic retrieval settings based on content type
+RETRIEVAL_K_BY_TYPE = {
+    "linkedin_post": 5,       # Short posts need less context
+    "linkedin_article": 15,   # Long articles need more comprehensive context
+    "twitter_thread": 8,      # Medium context for threads
+    "email_chain": 10,        # Balanced context for email sequences
+}
+
+def get_retrieval_k(content_type: str = None, custom_k: int = None) -> int:
+    """
+    Determine the number of chunks to retrieve dynamically.
+
+    Args:
+        content_type: Type of content being generated
+        custom_k: User-specified override value
+
+    Returns:
+        Number of chunks to retrieve
+    """
+    if custom_k is not None and custom_k > 0:
+        return custom_k
+
+    if content_type and content_type in RETRIEVAL_K_BY_TYPE:
+        return RETRIEVAL_K_BY_TYPE[content_type]
+
+    return RETRIEVAL_K
 
 # --- LLM CONFIGURATION ---
 TEMPLATE_SELECTION_TEMPERATURE = 0.3  # Lower for more deterministic selection
-CONTENT_GENERATION_TEMPERATURE = 0.7  # Higher for more creative content
+CONTENT_GENERATION_TEMPERATURE = 0.4  # Higher for more creative content
