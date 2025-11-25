@@ -479,7 +479,9 @@ async function handleStreamingResponse(response) {
         while (pendingUpdates.length > 0) {
             fullContent += pendingUpdates.shift();
         }
-        contentElement.textContent = fullContent;
+        // Store markdown and render as HTML
+        contentElement.setAttribute('data-markdown', fullContent);
+        contentElement.innerHTML = marked.parse(fullContent);
         isUpdating = false;
 
     } catch (error) {
@@ -520,17 +522,18 @@ function addUserMessage(message) {
 function addAIMessage(contentType, content) {
     const messageDiv = document.createElement('div');
     messageDiv.className = 'ai-message';
-    messageDiv.innerHTML = `
-        <div class="ai-message-content">
-            <span class="content-type-badge">${formatContentType(contentType)}</span>
-            <div class="generated-content">${escapeHtml(content)}</div>
-            <div class="message-actions">
-                <button class="copy-btn-small" onclick="copyContent(this)">
-                    <span>📋</span> Copy
-                </button>
-            </div>
+    const contentDiv = document.createElement('div');
+    contentDiv.className = 'ai-message-content';
+    contentDiv.innerHTML = `
+        <span class="content-type-badge">${formatContentType(contentType)}</span>
+        <div class="generated-content" data-markdown="${escapeHtml(content)}">${marked.parse(content)}</div>
+        <div class="message-actions">
+            <button class="copy-btn-small" onclick="copyContent(this)">
+                <span>📋</span> Copy
+            </button>
         </div>
     `;
+    messageDiv.appendChild(contentDiv);
     chatMessages.appendChild(messageDiv);
     scrollToBottom();
 }
@@ -566,7 +569,9 @@ function updateContentTypeBadge(messageDiv, contentType) {
 // Copy Content
 window.copyContent = async function(button) {
     const messageContent = button.closest('.ai-message-content');
-    const content = messageContent.querySelector('.generated-content').textContent;
+    const contentElement = messageContent.querySelector('.generated-content');
+    // Try to get markdown from data attribute, fallback to text content
+    const content = contentElement.getAttribute('data-markdown') || contentElement.textContent;
 
     try {
         await navigator.clipboard.writeText(content);
