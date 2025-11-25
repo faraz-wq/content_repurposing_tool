@@ -14,8 +14,10 @@ from typing import Dict
 
 from fastapi import FastAPI, HTTPException, status, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, HTMLResponse, FileResponse
+from fastapi.responses import JSONResponse, HTMLResponse, FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+import json
+import asyncio
 
 from src.workflow import create_workflow
 from src.config import PROMPT_TEMPLATES
@@ -327,6 +329,187 @@ async def generate_content(request: ContentGenerationRequest):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Unexpected error during content generation: {str(e)}"
         )
+
+
+@app.post(
+    "/api/v1/generate-stream",
+    status_code=status.HTTP_200_OK,
+    tags=["Content Generation"],
+)
+async def generate_content_stream(request: ContentGenerationRequest):
+    """
+    Stream content generation based on the provided query and content type.
+    Returns Server-Sent Events (SSE).
+    """
+    
+    if not workflow_app:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Workflow not initialized. Please try again later."
+        )
+    
+    # Validate content_type if provided
+    if request.content_type and request.content_type not in PROMPT_TEMPLATES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid content_type. Must be one of: {list(PROMPT_TEMPLATES.keys())}"
+        )
+    
+    # Validate that source_content is provided
+    if not request.source_content:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="source_content is required."
+        )
+    
+    # Create session and thread ID
+    session_id = f"session-{uuid.uuid4()}"
+    thread_id = f"request-{uuid.uuid4()}"
+    
+    # Create session in database
+    try:
+        await session_manager.create_session(session_id)
+    except Exception as e:
+        print(f"⚠️  Failed to create session: {e}")
+
+    async def event_generator():
+        # Check cache first
+        try:
+            cached_result = await cache_manager.get_cached_content(
+                request.query,
+                request.source_content,
+                request.content_type or "auto"
+            )
+            
+            if cached_result:
+                # Stream cached content
+                yield f"data: {json.dumps({'type': 'start', 'content_type': cached_result.get('content_type', 'auto')})}\n\n"
+                
+                # Stream the content in chunks to simulate generation (or just one big chunk)
+                content = cached_result["generated_content"]
+                chunk_size = 100
+                for i in range(0, len(content), chunk_size):
+                    chunk = content[i:i+chunk_size]
+                    yield f"data: {json.dumps({'type': 'token', 'content': chunk})}\n\n"
+                    await asyncio.sleep(0.01)  # Small delay for effect
+                
+                # Stream sources
+                sources = [SourceDocument(**s).dict() for s in cached_result.get("sources", [])]
+                yield f"data: {json.dumps({'type': 'sources', 'sources': sources})}\n\n"
+                
+                yield f"data: {json.dumps({'type': 'end', 'cached': True})}\n\n"
+                return
+        except Exception as e:
+            print(f"⚠️  Cache check failed: {e}")
+        
+        # Create query record
+        start_time = time.time()
+        query_id = None
+        try:
+            query_id = await query_manager.create_query(
+                session_id,
+                request.query,
+                request.source_content,
+                request.content_type
+            )
+        except Exception as e:
+            print(f"⚠️  Failed to create query record: {e}")
+        
+        # Initialize fresh state
+        initial_state = {
+            "query": request.query,
+            "source_content": request.source_content,
+            "content_type": request.content_type,
+            "vector_db_ready": False,
+            "retrieved_context": None,
+            "generated_content": None,
+            "source_documents": None,
+            "error": None,
+        }
+        
+        config = {"configurable": {"thread_id": thread_id}}
+        
+        full_content = ""
+        final_content_type = request.content_type
+        sources = []
+        error_occurred = None
+        
+        try:
+            # Stream events from the workflow
+            async for event in workflow_app.astream_events(initial_state, config, version="v1"):
+                kind = event["event"]
+                
+                # Handle different event types
+                if kind == "on_chat_model_stream":
+                    content = event["data"]["chunk"].content
+                    if content:
+                        full_content += content
+                        yield f"data: {json.dumps({'type': 'token', 'content': content})}\n\n"
+                
+                elif kind == "on_chain_end":
+                    # Check if this is the end of the main workflow
+                    if event["name"] == "LangGraph":
+                        output = event["data"].get("output")
+                        if output:
+                            if output.get("content_type"):
+                                final_content_type = output["content_type"]
+                                yield f"data: {json.dumps({'type': 'start', 'content_type': final_content_type})}\n\n"
+                            
+                            if output.get("source_documents"):
+                                raw_sources = output["source_documents"]
+                                sources = []
+                                for doc in raw_sources:
+                                    sources.append({
+                                        "source": os.path.basename(doc.metadata.get("source", "Unknown")),
+                                        "page": doc.metadata.get("page", 0),
+                                        "content_preview": doc.page_content[:100] + "..." if len(doc.page_content) > 100 else doc.page_content
+                                    })
+                                yield f"data: {json.dumps({'type': 'sources', 'sources': sources})}\n\n"
+                            
+                            if output.get("error"):
+                                error_occurred = output["error"]
+                                yield f"data: {json.dumps({'type': 'error', 'error': error_occurred})}\n\n"
+
+            # End of stream
+            yield f"data: {json.dumps({'type': 'end', 'cached': False})}\n\n"
+            
+            # Post-processing: Update DB and Cache
+            processing_time_ms = int((time.time() - start_time) * 1000)
+            
+            if query_id:
+                status = "failed" if error_occurred else "completed"
+                try:
+                    await query_manager.update_query_status(
+                        query_id, status, processing_time_ms, error_occurred
+                    )
+                except Exception as e:
+                    print(f"⚠️  Failed to update query status: {e}")
+            
+            if not error_occurred and full_content:
+                try:
+                    await cache_manager.cache_content(
+                        request.query,
+                        request.source_content,
+                        final_content_type,
+                        full_content,
+                        sources
+                    )
+                except Exception as e:
+                    print(f"⚠️  Failed to cache result: {e}")
+                    
+        except Exception as e:
+            print(f"❌ Streaming error: {e}")
+            yield f"data: {json.dumps({'type': 'error', 'error': str(e)})}\n\n"
+            
+            if query_id:
+                try:
+                    await query_manager.update_query_status(
+                        query_id, "failed", int((time.time() - start_time) * 1000), str(e)
+                    )
+                except:
+                    pass
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
 
 
 @app.post(

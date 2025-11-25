@@ -66,7 +66,8 @@ def content_generation_agent(state: WorkflowState) -> WorkflowState:
             model=MODEL_NAME,
             temperature=CONTENT_GENERATION_TEMPERATURE,
             openai_api_key=OPENROUTER_API_KEY,
-            openai_api_base=OPENROUTER_BASE_URL
+            openai_api_base=OPENROUTER_BASE_URL,
+            streaming=True
         )
         
         # Get the appropriate template
