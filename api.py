@@ -8,10 +8,11 @@ Designed for multi-user scenarios with stateless operation and context managemen
 import os
 import io
 import uuid
+import time
 from contextlib import asynccontextmanager
 from typing import Dict
 
-from fastapi import FastAPI, HTTPException, status, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, status, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,21 +27,38 @@ from src.api.models import (
     ErrorResponse,
 )
 from src.utils import extract_text_from_file
+from src.database import (
+    db_manager,
+    session_manager,
+    query_manager,
+    cache_manager,
+    document_manager
+)
 
 
 # Global workflow instance (shared across requests for efficiency)
 workflow_app = None
+startup_time = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """
     Lifespan context manager for startup and shutdown events.
-    Initializes the workflow once at startup for efficiency.
+    Initializes the workflow and database connections at startup.
     """
-    global workflow_app
+    global workflow_app, startup_time
     
     print("🚀 Initializing Content Repurposing Engine API...")
+    startup_time = time.time()
+    
+    # Initialize database connections
+    try:
+        await db_manager.initialize()
+        print("✅ Database connections initialized")
+    except Exception as e:
+        print(f"❌ Failed to initialize databases: {e}")
+        raise
     
     # Initialize workflow once at startup
     try:
@@ -50,11 +68,15 @@ async def lifespan(app: FastAPI):
         print(f"❌ Failed to initialize workflow: {e}")
         raise
     
+    print("✅ API ready to accept requests")
+    
     yield
     
     # Cleanup on shutdown
     print("🛑 Shutting down Content Repurposing Engine API...")
+    await db_manager.close()
     workflow_app = None
+    print("✅ Shutdown complete")
 
 
 # Create FastAPI app
@@ -152,10 +174,6 @@ async def generate_content(request: ContentGenerationRequest):
             detail=f"Invalid content_type. Must be one of: {list(PROMPT_TEMPLATES.keys())}"
         )
     
-    # Create a unique thread ID for this request (stateless operation)
-    # Each request gets its own isolated execution context
-    thread_id = f"request-{uuid.uuid4()}"
-    
     # Validate that source_content is provided
     if not request.source_content:
         raise HTTPException(
@@ -163,7 +181,50 @@ async def generate_content(request: ContentGenerationRequest):
             detail="source_content is required. Please provide text content or use the /api/v1/generate-from-file endpoint to upload a file."
         )
     
-    # Initialize fresh state for this request (no context carryover)
+    # Create session and thread ID
+    session_id = f"session-{uuid.uuid4()}"
+    thread_id = f"request-{uuid.uuid4()}"
+    
+    # Create session in database
+    try:
+        await session_manager.create_session(session_id)
+    except Exception as e:
+        print(f"⚠️  Failed to create session: {e}")
+    
+    # Check cache first
+    try:
+        cached_result = await cache_manager.get_cached_content(
+            request.query,
+            request.source_content,
+            request.content_type or "auto"
+        )
+        
+        if cached_result:
+            return ContentGenerationResponse(
+                success=True,
+                content_type=request.content_type or "auto",
+                generated_content=cached_result["generated_content"],
+                sources=[SourceDocument(**s) for s in cached_result.get("sources", [])],
+                error=None,
+                cached=True
+            )
+    except Exception as e:
+        print(f"⚠️  Cache check failed: {e}")
+    
+    # Create query record
+    start_time = time.time()
+    query_id = None
+    try:
+        query_id = await query_manager.create_query(
+            session_id,
+            request.query,
+            request.source_content,
+            request.content_type
+        )
+    except Exception as e:
+        print(f"⚠️  Failed to create query record: {e}")
+    
+    # Initialize fresh state for this request
     initial_state = {
         "query": request.query,
         "source_content": request.source_content,
@@ -180,8 +241,19 @@ async def generate_content(request: ContentGenerationRequest):
         config = {"configurable": {"thread_id": thread_id}}
         final_state = workflow_app.invoke(initial_state, config)
         
+        processing_time_ms = int((time.time() - start_time) * 1000)
+        
         # Check for errors
         if final_state.get("error"):
+            # Update query status
+            if query_id:
+                try:
+                    await query_manager.update_query_status(
+                        query_id, "failed", processing_time_ms, final_state["error"]
+                    )
+                except Exception as e:
+                    print(f"⚠️  Failed to update query status: {e}")
+            
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=final_state["error"]
@@ -189,6 +261,15 @@ async def generate_content(request: ContentGenerationRequest):
         
         # Check if content was generated
         if not final_state.get("generated_content"):
+            if query_id:
+                try:
+                    await query_manager.update_query_status(
+                        query_id, "failed", processing_time_ms, 
+                        "Content generation failed without error message"
+                    )
+                except Exception as e:
+                    print(f"⚠️  Failed to update query status: {e}")
+            
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="Content generation failed without error message"
@@ -206,6 +287,27 @@ async def generate_content(request: ContentGenerationRequest):
                     )
                 )
         
+        # Update query status to completed
+        if query_id:
+            try:
+                await query_manager.update_query_status(
+                    query_id, "completed", processing_time_ms
+                )
+            except Exception as e:
+                print(f"⚠️  Failed to update query status: {e}")
+        
+        # Cache the result
+        try:
+            await cache_manager.cache_content(
+                request.query,
+                request.source_content,
+                final_state["content_type"],
+                final_state["generated_content"],
+                [s.dict() for s in sources]
+            )
+        except Exception as e:
+            print(f"⚠️  Failed to cache result: {e}")
+        
         # Return successful response
         return ContentGenerationResponse(
             success=True,
@@ -213,6 +315,7 @@ async def generate_content(request: ContentGenerationRequest):
             generated_content=final_state["generated_content"],
             sources=sources,
             error=None,
+            cached=False
         )
         
     except HTTPException:

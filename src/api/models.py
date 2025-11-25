@@ -38,6 +38,7 @@ class ContentGenerationResponse(BaseModel):
     generated_content: str = Field(..., description="The generated content")
     sources: List[SourceDocument] = Field(default_factory=list, description="Source documents used")
     error: Optional[str] = Field(None, description="Error message if generation failed")
+    cached: bool = Field(default=False, description="Whether this result came from cache")
     
     class Config:
         json_schema_extra = {
@@ -52,7 +53,8 @@ class ContentGenerationResponse(BaseModel):
                         "content_preview": "The renewable energy sector is expected to create..."
                     }
                 ],
-                "error": None
+                "error": None,
+                "cached": False
             }
         }
 

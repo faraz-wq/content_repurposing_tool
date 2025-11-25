@@ -12,5 +12,9 @@ langgraph
 langgraph-checkpoint
 pypdf
 chromadb
+httpx
 sentence-transformers
 python-dotenv
+asyncpg
+redis
+psycopg2-binary
